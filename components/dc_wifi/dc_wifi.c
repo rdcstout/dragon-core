@@ -31,6 +31,7 @@ static const char *TAG = "dc_wifi";
 #define KEY_AP_IP   "ap_ip"
 #define KEY_AP_EN   "ap_enabled"   // legacy bool, migrated to KEY_AP_MODE
 #define KEY_AP_MODE "ap_mode"      // u8 dc_wifi_ap_mode_t
+#define KEY_HOSTNAME "hostname"    // user override for the DHCP/mDNS hostname
 
 // ~4 s per attempt. The CONSTRAINED profile tries 20 (≈ 80 s) to ride out a flaky
 // mesh node before falling back to the portal; STANDARD uses the original 5 (≈ 20 s),
@@ -49,6 +50,8 @@ static esp_netif_t *s_ap_netif = NULL;
 static esp_timer_handle_t s_ap_temp_timer = NULL;   // TEMP-mode AP shutdown
 static esp_timer_handle_t s_no_ip_timer   = NULL;   // "associated but no DHCP IP" watchdog
 #define NO_IP_TIMEOUT_US  (5ULL * 1000000ULL)       // 5s to get a DHCP lease, else drop & re-scan
+static esp_timer_handle_t s_reconnect_timer = NULL; // periodic "retry saved SSID if down"
+#define RECONNECT_PERIOD_US  (30ULL * 1000000ULL)   // retry a dropped STA every 30s, indefinitely
 static int s_retry = 0;
 // Radio tuning profile (see dc_wifi.h). Default STANDARD reproduces the pre-0.30
 // STA behavior; products with a weak antenna call dc_wifi_set_radio_profile().
@@ -427,6 +430,45 @@ static void no_ip_watch_stop(void)
     if (s_no_ip_timer) esp_timer_stop(s_no_ip_timer);
 }
 
+// Periodic, give-up-proof STA reconnect. The reactive disconnect handler retries
+// only a bounded number of times and then latches BIT_FAILED — a signal that is
+// only consumed at boot, so a drop after long idle would otherwise never recover
+// (the device stays locally usable but off-network). This timer re-attempts the
+// saved SSID forever whenever we are configured as a station and not currently
+// connected, and clears the reactive retry budget so each tick gets a fresh burst
+// of attempts.
+//
+// Do not retry from AP_PORTAL. dc_portal snapshots that mode at startup to decide
+// whether setup endpoints are exempt from auth and whether captive DNS should run.
+// Connecting in the background would leave those setup endpoints unauthenticated on
+// the home LAN. It could also race a user-initiated portal scan because ESP-IDF does
+// not allow scans and STA connects at the same time. Boot-time failures therefore
+// stay in the recovery portal; this timer handles drops after a successful boot.
+static void reconnect_tick(void *arg)
+{
+    (void)arg;
+    if (s_state == DC_WIFI_STATE_STA_CONNECTED) return;   // already up
+    if (s_state == DC_WIFI_STATE_AP_PORTAL) return;       // keep setup portal isolated
+    if (s_sta_ssid[0] == '\0') return;                    // no saved SSID to reconnect to
+    if (dc_wifi_is_scanning()) return;                    // don't abort an in-flight scan
+    // Let the current reactive burst finish. CONSTRAINED allows 20 attempts, which
+    // can outlast this timer period; resetting s_retry mid-burst would restart it.
+    if (s_retry > 0 && s_retry < sta_max_retries()) return;
+    ESP_LOGW(TAG, "periodic reconnect: re-attempting saved SSID '%s'", s_sta_ssid);
+    s_retry = 0;
+    esp_wifi_connect();
+}
+
+static void reconnect_watch_start(void)
+{
+    if (s_reconnect_timer == NULL) {
+        const esp_timer_create_args_t args = { .callback = reconnect_tick, .name = "wifi_reconn" };
+        if (esp_timer_create(&args, &s_reconnect_timer) != ESP_OK) return;
+    }
+    esp_timer_stop(s_reconnect_timer);
+    esp_timer_start_periodic(s_reconnect_timer, RECONNECT_PERIOD_US);
+}
+
 // ---------- STA mode ----------
 
 static void start_sta_mode(const char *ssid, const char *pass)
@@ -523,7 +565,12 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
                 ESP_LOGW(TAG, "STA disconnect; retry %d/%d", s_retry, sta_max_retries());
                 esp_wifi_connect();
             } else {
-                ESP_LOGW(TAG, "STA gave up; falling back to portal");
+                // Reactive retry budget exhausted. At boot, BIT_FAILED drives the
+                // portal fallback (bad/missing creds). Mid-session that bit is a
+                // dead signal, so mark us no-longer-connected and let the periodic
+                // reconnect timer keep re-attempting the saved SSID forever.
+                ESP_LOGW(TAG, "STA retry budget exhausted; periodic reconnect will keep trying");
+                s_state = DC_WIFI_STATE_STA_CONNECTING;
                 xEventGroupSetBits(s_events, BIT_FAILED);
             }
         }
@@ -636,6 +683,17 @@ esp_err_t dc_wifi_start(void)
     // app_nvs blobs so the device rejoins without re-provisioning.
     migrate_stock_nvs();
 
+    // Apply a user hostname override (dc_wifi_set_hostname) over the product default
+    // set via dc_wifi_set_identity(). Read here, after NVS is up and before the
+    // hostname reaches esp_netif/mDNS below, so products need no per-boot glue.
+    {
+        char stored[sizeof(s_hostname)];
+        if (nvs_read_str(KEY_HOSTNAME, stored, sizeof(stored)) == ESP_OK &&
+            dc_wifi_hostname_valid(stored)) {
+            snprintf(s_hostname, sizeof(s_hostname), "%s", stored);
+        }
+    }
+
     // Netif + event loop
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -708,6 +766,10 @@ esp_err_t dc_wifi_start(void)
         ESP_LOGI(TAG, "no saved WiFi credentials");
         start_ap_mode();
     }
+    // Arm the give-up-proof reconnect now that the boot decision is made. It no-ops
+    // while connected or in the setup portal, and keeps re-attempting the saved SSID
+    // after a post-boot drop (the reactive retry path alone latches and never recovers).
+    reconnect_watch_start();
     return ESP_OK;
 }
 
@@ -806,6 +868,29 @@ dc_wifi_ap_mode_t dc_wifi_ap_mode_from_str(const char *s, dc_wifi_ap_mode_t fall
     if (strcmp(s, "off")      == 0) return DC_WIFI_AP_OFF;
     if (strcmp(s, "fallback") == 0) return DC_WIFI_AP_FALLBACK;
     return fallback;
+}
+
+esp_err_t dc_wifi_get_hostname(char *out, size_t out_size)
+{
+    if (out == NULL || out_size == 0) return ESP_ERR_INVALID_ARG;
+    // Effective value: a valid NVS override wins, else the identity default that
+    // set_identity copied into s_hostname (or the built-in DC_WIFI_DEFAULT_HOSTNAME).
+    char stored[sizeof(s_hostname)];
+    if (nvs_read_str(KEY_HOSTNAME, stored, sizeof(stored)) == ESP_OK &&
+        dc_wifi_hostname_valid(stored)) {
+        snprintf(out, out_size, "%s", stored);
+    } else {
+        snprintf(out, out_size, "%s", s_hostname);
+    }
+    return ESP_OK;
+}
+
+esp_err_t dc_wifi_set_hostname(const char *hostname)
+{
+    if (!dc_wifi_hostname_valid(hostname)) return ESP_ERR_INVALID_ARG;
+    // Persist only; the new hostname is applied by dc_wifi_start() on the next boot
+    // (esp_netif/mDNS bind the hostname once, at init).
+    return nvs_write_str(KEY_HOSTNAME, hostname);
 }
 
 esp_err_t dc_wifi_get_ap_config(dc_wifi_ap_config_t *out)
