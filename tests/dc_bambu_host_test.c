@@ -44,6 +44,28 @@ static void expect_phase(const char *state, dc_bambu_gcode_phase_t want)
     printf("[%s] phase %-9s want=%d got=%d\n", ok ? "PASS" : "FAIL", state, want, got);
 }
 
+static void expect_print_error(const char *json, int want_found, uint32_t want_code)
+{
+    uint32_t got_code = UINT32_MAX;
+    int got_found = dc_bambu_print_error_code(json, &got_code);
+    int ok = got_found == want_found && (!want_found || got_code == want_code);
+    if (!ok) fails++;
+    printf("[%s] print-error want=%d/%u got=%d/%u\n", ok ? "PASS" : "FAIL",
+           want_found, (unsigned)want_code, got_found, (unsigned)got_code);
+}
+
+static void expect_next_error(const char *name, uint32_t current, int got_phase,
+                              dc_bambu_gcode_phase_t phase, int got_code,
+                              uint32_t incoming, uint32_t want)
+{
+    uint32_t got = dc_bambu_next_print_error_code(
+        current, got_phase, phase, got_code, incoming);
+    int ok = got == want;
+    if (!ok) fails++;
+    printf("[%s] next-error %-20s want=%u got=%u\n", ok ? "PASS" : "FAIL",
+           name, (unsigned)want, (unsigned)got);
+}
+
 
 static void expect_chamber_fresh(const char *name, int64_t now_us,
                                  int64_t sample_us, int want)
@@ -60,11 +82,20 @@ int main(void)
     // --- active-filament tri-state ---
     // PRESENT: AMS active tray carries a type.
     expect_fila("ams tray0 PETG",
-        "{\"print\":{\"ams\":{\"ams\":[{\"tray\":[{\"tray_type\":\"PETG\"},{\"tray_type\":\"PLA\"}]}],\"tray_now\":\"0\"},\"vt_tray\":{\"tray_type\":\"\"}}}",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PETG\"},{\"id\":\"1\",\"tray_type\":\"PLA\"}]}],\"tray_now\":\"0\"},\"vt_tray\":{\"tray_type\":\"\"}}}",
         DC_FILA_PRESENT, "PETG");
     expect_fila("ams tray1 PLA",
-        "{\"print\":{\"ams\":{\"ams\":[{\"tray\":[{\"tray_type\":\"PETG\"},{\"tray_type\":\"PLA\"}]}],\"tray_now\":\"1\"}}}",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PETG\"},{\"id\":\"1\",\"tray_type\":\"PLA\"}]}],\"tray_now\":\"1\"}}}",
         DC_FILA_PRESENT, "PLA");
+    // PRESENT: a later ordinary AMS unit resolves by unit/tray IDs rather than
+    // payload position.
+    expect_fila("ams unit1 tray1 PETG-CF",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PLA\"}]},{\"id\":\"1\",\"tray\":[{\"id\":\"0\"},{\"id\":\"1\",\"tray_type\":\"PETG-CF\"}]}],\"tray_now\":\"5\"}}}",
+        DC_FILA_PRESENT, "PETG-CF");
+    // PRESENT: AMS HT is a single-slot unit whose tray_now is the unit ID.
+    expect_fila("ams ht unit128 PETG",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"128\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PETG\"}]}],\"tray_now\":\"128\"}}}",
+        DC_FILA_PRESENT, "PETG");
     // PRESENT: external spool.
     expect_fila("ext spool ABS",
         "{\"print\":{\"ams\":{\"tray_now\":\"254\"},\"vt_tray\":{\"id\":\"254\",\"tray_type\":\"ABS\"}}}",
@@ -75,8 +106,12 @@ int main(void)
         DC_FILA_EMPTY, NULL);
     // EMPTY: active AMS slot with an empty type (unloaded) -> clear.
     expect_fila("ams tray0 empty",
-        "{\"print\":{\"ams\":{\"ams\":[{\"tray\":[{\"tray_type\":\"\"}]}],\"tray_now\":\"0\"}}}",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"\"}]}],\"tray_now\":\"0\"}}}",
         DC_FILA_EMPTY, NULL);
+    // ABSENT: an ID-only tray does not explicitly report its material.
+    expect_fila("ams tray2 missing type",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"2\"}]}],\"tray_now\":\"2\"}}}",
+        DC_FILA_ABSENT, NULL);
     // ABSENT: a delta report that omits filament state -> keep prior (no clobber).
     expect_fila("delta no filament",
         "{\"print\":{\"bed_temper\":60.0,\"chamber_temper\":40.0}}",
@@ -94,8 +129,34 @@ int main(void)
     expect_fila("ext spool empty",
         "{\"print\":{\"vt_tray\":{\"id\":\"254\",\"tray_type\":\"\"}}}",
         DC_FILA_EMPTY, NULL);
+    // PRESENT: a complete AMS object can still be used when the outer report is
+    // truncated later in the controller's reassembly buffer.
+    expect_fila("truncated after ams",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"0\"},{\"id\":\"1\",\"tray_type\":\"PETG\"}]}],\"tray_now\":\"1\"},\"bed_temper\":70,\"later_incomplete\":{",
+        DC_FILA_PRESENT, "PETG");
     // The reviewer's PETG -> no-spool transition: an EMPTY report tells parse_report
     // to clear the stored PETG (see dc_bambu.c); ABSENT deltas leave it untouched.
+
+    // Missing or truncated material fields preserve prior material; only an
+    // explicit empty type or no-spool selection clears it, including AMS HT.
+    expect_fila("ams ht missing type",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"128\",\"tray\":[{\"id\":\"0\"}]}],\"tray_now\":\"128\"}}}",
+        DC_FILA_ABSENT, NULL);
+    expect_fila("ams ht explicit empty",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"128\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"\"}]}],\"tray_now\":\"128\"}}}",
+        DC_FILA_EMPTY, NULL);
+    expect_fila("ams ht type-only delta",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"128\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PETG\"}]}]}}}",
+        DC_FILA_ABSENT, NULL);
+    expect_fila("ams ht truncated tray",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"128\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PE",
+        DC_FILA_ABSENT, NULL);
+    expect_fila("ams explicit empty",
+        "{\"print\":{\"ams\":{\"ams\":[{\"id\":\"0\",\"tray\":[{\"id\":\"2\",\"tray_type\":\"\"}]}],\"tray_now\":\"2\"}}}",
+        DC_FILA_EMPTY, NULL);
+    expect_fila("explicit no spool",
+        "{\"print\":{\"ams\":{\"tray_now\":\"255\"}}}",
+        DC_FILA_EMPTY, NULL);
 
     // --- filament -> zone matching (case-insensitive prefix) ---
     expect_zone("PETG", 1);
@@ -159,6 +220,28 @@ int main(void)
     expect_phase("FAILED",      DC_BAMBU_GCODE_ERROR);
     expect_phase("IDLE",        DC_BAMBU_GCODE_IDLE);
     expect_phase("UNRECOGNIZED", DC_BAMBU_GCODE_UNKNOWN);
+
+    // FAILED is also emitted after a deliberate user stop. The accompanying
+    // print_error distinguishes that zero-code transition from a real fault.
+    expect_print_error("{\"print\":{\"print_error\":0}}", 1, 0);
+    expect_print_error("{\"print\":{\"print_error\":1234}}", 1, 1234);
+    expect_print_error("{\"print\":{\"print_error\":\"0x04D2\"}}", 1, 1234);
+    expect_print_error("{\"print\":{}}", 0, 0);
+    expect_print_error("{\"history\":{\"print_error\":77},\"print\":{\"print_error\":12}}", 1, 12);
+    expect_print_error("{\"print\":{\"history\":{\"print_error\":77}}}", 0, 0);
+    expect_print_error("{\"print\":{\"print_error\":4294967296}}", 0, 0);
+    expect_print_error("{\"print\":{\"print_error\":\"1234junk\"}}", 0, 0);
+
+    // A new active/idle phase clears an omitted stale error. FAILED without a
+    // new code retains a genuine fault; an explicit zero clears it.
+    expect_next_error("RUNNING clears stale", 1234, 1,
+                      DC_BAMBU_GCODE_PRINTING, 0, 0, 0);
+    expect_next_error("IDLE clears stale", 1234, 1,
+                      DC_BAMBU_GCODE_IDLE, 0, 0, 0);
+    expect_next_error("FAILED retains", 1234, 1,
+                      DC_BAMBU_GCODE_ERROR, 0, 0, 1234);
+    expect_next_error("explicit zero", 1234, 1,
+                      DC_BAMBU_GCODE_ERROR, 1, 0, 0);
 
     printf(fails ? "\n%d FAILED\n" : "\nALL PASS\n", fails);
     return fails ? 1 : 0;
